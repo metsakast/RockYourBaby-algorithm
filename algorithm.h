@@ -1,0 +1,11 @@
+//
+// Created by patri on 12/11/2026.
+//
+
+#ifndef ROCKYOURBABY_ALGORITHM_H
+#define ROCKYOURBABY_ALGORITHM_H
+
+void algo_init(void);
+void algo_step(float bpm, float cry_pct, float t, int *f, int *a);
+
+#endif //ROCKYOURBABY_ALGORITHM_H
