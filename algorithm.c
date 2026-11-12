@@ -29,5 +29,9 @@ void algo_step(float bpm, float cry_pct, float t, int *f, int *a) {
     *a = currentCellA;
 }
 
-
-
+float stress_from_bpm(float bpm) {
+    float s = 10.0f + (bpm - 60) / 2.0f;
+    if (s < 10.0f) s = 10.0f;
+    else if (s > 100.0f) s = 100.0f;
+    return s;
+}
