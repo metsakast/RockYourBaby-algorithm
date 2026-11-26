@@ -6,4 +6,8 @@ set(CMAKE_C_STANDARD 99)
 add_executable(RockYourBaby
         algorithm.c
         algorithm.h
-        main.c)
+        main.c
+        fake_baby.c
+        fake_baby.h)
+
+target_compile_options(RockYourBaby PRIVATE -Wall -Wextra -Wshadow)
