@@ -51,20 +51,56 @@ void algo_init(void) {
     prev_a = 5;
 }
 
-void algo_step(float bpm, float cry_pct, float t, int *f, int *a) {
+static void log_decision(float t, const char *phase_name, float s, const char *decision) {
+    printf("t=%5.1f  (%d,%d)  %-8s  s=%6.2f  s_before=%6.2f  %s\n",
+           t, current_cell_f, current_cell_a, phase_name, s, s_before, decision);
+}
 
-    if (t - t_entered >= T_WAIT) {
-        if (current_cell_f >= current_cell_a && current_cell_f != 1) {
-            current_cell_f -= 1;
-            t_entered = t;
-            printf("CELL F CHANGED, NOW: %d, TIME: %.1f\n", current_cell_f, t_entered);
+void algo_step(float bpm, float cry_pct, float t, int *f, int *a) {
+    (void)cry_pct;
+
+    if (phase != PH_DONE && t - t_entered >= T_WAIT) {
+        float s = stress_from_bpm(bpm);
+
+        if (phase == PH_SETTLING) {
+            s_before = s;
+            log_decision(t, "SETTLING", s, "RECORD");
+            if (next_move(t)) {
+                phase = PH_TESTING;
+            }
+            else {
+                phase = PH_DONE;
+                log_decision(t, "SETTLING", s, "STUCK");
+            }
         }
-        else if (current_cell_a >= current_cell_f && current_cell_a != 1){
-            current_cell_a -= 1;
-            t_entered = t;
-            printf("CELL A CHANGED, NOW: %d, TIME: %.1f\n", current_cell_a, t_entered);
+
+        else if (phase == PH_TESTING) {  //testing KEEP case
+            if (s < s_before - DELTA) {
+                first_failed = 0;
+                if (current_cell_a == 1 && current_cell_f == 1) {
+                    log_decision(t, "TESTING", s, "KEEP -> DONE");
+                    phase = PH_DONE;
+                } else {
+                    log_decision(t, "TESTING", s, "KEEP");
+                    s_before = s;
+                    if (next_move(t) == 0) {
+                        log_decision(t, "TESTING", s, "STUCK");
+                        phase = PH_DONE;
+                    }
+                }
+            }
+            else {
+                if (s <= s_before + DELTA) log_decision(t, "TESTING", s, "BACK FLAT");
+                else log_decision(t, "TESTING", s, "BACK RISE");
+                current_cell_f = prev_f;
+                current_cell_a = prev_a;
+                t_entered = t;
+                first_failed++;
+                phase = PH_SETTLING;
+            }
         }
     }
+
     *f = current_cell_f;
     *a = current_cell_a;
 }
