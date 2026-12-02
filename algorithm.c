@@ -10,7 +10,6 @@ typedef enum { PH_SETTLING, PH_TESTING, PH_DONE } Phase;
 static int current_cell_f = 5;
 static int current_cell_a = 5;
 static float t_entered = 0.0f;
-// new ones - all get reset in algo_init
 static Phase phase;
 static float s_before;
 static int prev_a, prev_f;
@@ -51,9 +50,15 @@ void algo_init(void) {
     prev_a = 5;
 }
 
-static void log_decision(float t, const char *phase_name, float s, const char *decision) {
-    printf("t=%5.1f  (%d,%d)  %-8s  s=%6.2f  s_before=%6.2f  %s\n",
-           t, current_cell_f, current_cell_a, phase_name, s, s_before, decision);
+static void log_line(float t, int from_f, int from_a, float bpm, float s, const char *what) {
+    printf("%7.1f   (F%d,A%d)   %3.0f   %5.1f %%  %-17s", t, from_f, from_a, bpm, s, what);
+    if (current_cell_f != from_f || current_cell_a != from_a)
+        printf(" -> (F%d,A%d)", current_cell_f, current_cell_a);
+    printf("\n");
+}
+
+int algo_done(void) {
+    return phase == PH_DONE;
 }
 
 void algo_step(float bpm, float cry_pct, float t, int *f, int *a) {
@@ -61,46 +66,50 @@ void algo_step(float bpm, float cry_pct, float t, int *f, int *a) {
 
     if (phase != PH_DONE && t - t_entered >= T_WAIT) {
         float s = stress_from_bpm(bpm);
+        int from_f = current_cell_f, from_a = current_cell_a;
 
         if (phase == PH_SETTLING) {
             s_before = s;
-            log_decision(t, "SETTLING", s, "RECORD");
             if (next_move(t)) {
+                log_line(t, from_f, from_a, bpm, s, "settled");
                 phase = PH_TESTING;
-            }
-            else {
+            } else {
+                log_line(t, from_f, from_a, bpm, s, "STUCK");
                 phase = PH_DONE;
-                log_decision(t, "SETTLING", s, "STUCK");
             }
         }
-
-        else if (phase == PH_TESTING) {  //testing KEEP case
-            if (s < s_before - DELTA) {
+        else if (phase == PH_TESTING) {
+            if (s < s_before - DELTA) {                      // KEEP
                 first_failed = 0;
-                if (current_cell_a == 1 && current_cell_f == 1) {
-                    log_decision(t, "TESTING", s, "KEEP -> DONE");
+                if (current_cell_f == 1 && current_cell_a == 1) {
+                    log_line(t, from_f, from_a, bpm, s, "calm: DONE");
                     phase = PH_DONE;
                 } else {
-                    log_decision(t, "TESTING", s, "KEEP");
                     s_before = s;
-                    if (next_move(t) == 0) {
-                        log_decision(t, "TESTING", s, "STUCK");
+                    if (next_move(t)) {
+                        log_line(t, from_f, from_a, bpm, s, "dropped, keep");
+                    } else {
+                        log_line(t, from_f, from_a, bpm, s, "dropped, STUCK");
                         phase = PH_DONE;
                     }
                 }
             }
-            else {
-                if (s <= s_before + DELTA) log_decision(t, "TESTING", s, "BACK FLAT");
-                else log_decision(t, "TESTING", s, "BACK RISE");
+            else {                                           // BACK
+                const char *what;
+                if (s <= s_before + DELTA) {
+                    what = "no drop, go back";
+                } else {
+                    what = "rose, go back";
+                }
                 current_cell_f = prev_f;
                 current_cell_a = prev_a;
                 t_entered = t;
                 first_failed++;
                 phase = PH_SETTLING;
+                log_line(t, from_f, from_a, bpm, s, what);
             }
         }
     }
-
     *f = current_cell_f;
     *a = current_cell_a;
 }
