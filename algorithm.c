@@ -14,6 +14,7 @@ static Phase phase;
 static float s_before;
 static int prev_a, prev_f;
 static int first_failed;
+static const char *last_status = "starting";   // last decision, for the display
 
 static int next_move(float t) {
     int cand_f[2], cand_a[2];
@@ -51,6 +52,7 @@ void algo_init(void) {
 }
 
 static void log_line(float t, int from_f, int from_a, float bpm, float s, const char *what) {
+    last_status = what;
     printf("%7.1f   (F%d,A%d)   %3.0f   %5.1f %%  %-17s", t, from_f, from_a, bpm, s, what);
     if (current_cell_f != from_f || current_cell_a != from_a)
         printf(" -> (F%d,A%d)", current_cell_f, current_cell_a);
@@ -59,6 +61,16 @@ static void log_line(float t, int from_f, int from_a, float bpm, float s, const 
 
 int algo_done(void) {
     return phase == PH_DONE;
+}
+
+const char *algo_status(void) {
+    return last_status;
+}
+
+const char *algo_phase_name(void) {
+    if (phase == PH_SETTLING) return "SETTLING";
+    if (phase == PH_TESTING)  return "TESTING";
+    return "DONE";
 }
 
 void algo_step(float bpm, float cry_pct, float t, int *f, int *a) {

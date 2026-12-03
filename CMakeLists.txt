@@ -8,6 +8,7 @@ add_executable(RockYourBaby
         algorithm.h
         main.c
         fake_baby.c
-        fake_baby.h)
+        fake_baby.h
+)
 
 target_compile_options(RockYourBaby PRIVATE -Wall -Wextra -Wshadow)

@@ -1,6 +1,10 @@
+#define _DEFAULT_SOURCE   // makes usleep visible on Linux
 #include <stdio.h>
 #include "algorithm.h"
 #include "fake_baby.h"
+#ifdef USE_GUI
+#include "gui.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -22,13 +26,30 @@ int main(void) {
     float t;
     algo_init();
     baby_init();
+
+    #ifdef USE_GUI
+        gui_init();
+    #endif
+
     printf("  t (s)   cell      BPM   stress   decision\n");
     for (int i = 0; i < 3000; i++) {
         t = i * 0.1f;
         bpm = baby_update(f, a, 0.1f);
         algo_step(bpm, 0.0f, t, &f, &a);
+        #ifdef USE_GUI
+        if (i % 10 == 0 || algo_done())
+            gui_update(t, f, a, bpm, baby_cry(), stress_from_bpm(bpm),
+                       algo_phase_name(), algo_status());
+        #endif
         if (algo_done()) break;
-        if (SPEEDUP > 0) sleep_ms(100 / SPEEDUP);
+        #if SPEEDUP > 0
+        sleep_ms(100 / SPEEDUP);
+        #endif
     }
     printf("Finished at t = %.1f s in cell (%d,%d)\n", t, f, a);
+    #ifdef USE_GUI
+    sleep_ms(10000);   // keep the final screen visible for 10 s
+    gui_close();
+    #endif
+    return 0;
 }
