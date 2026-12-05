@@ -1,7 +1,3 @@
-//
-// Created by patri on 12/11/2026.
-//
-
 #ifndef ROCKYOURBABY_ALGORITHM_H
 #define ROCKYOURBABY_ALGORITHM_H
 
