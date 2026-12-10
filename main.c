@@ -1,3 +1,8 @@
+/* main.c - runs the Decision Making submodule on laptop.
+ *
+ */
+
+#ifndef BOARD
 #define _DEFAULT_SOURCE   // makes usleep visible on Linux
 #include <stdio.h>
 #include "algorithm.h"
@@ -35,7 +40,7 @@ int main(void) {
     for (int i = 0; i < 3000; i++) {
         t = i * 0.1f;
         bpm = baby_update(f, a, 0.1f);
-        algo_step(bpm, 0.0f, t, &f, &a);
+        algo_step(bpm, baby_cry(), t, &f, &a);
         #ifdef USE_GUI
         if (i % 10 == 0 || algo_done())
             gui_update(t, f, a, bpm, baby_cry(), stress_from_bpm(bpm),
@@ -53,3 +58,4 @@ int main(void) {
     #endif
     return 0;
 }
+#endif

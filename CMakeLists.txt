@@ -9,6 +9,7 @@ add_executable(RockYourBaby
         main.c
         fake_baby.c
         fake_baby.h
+        board_main.c
 )
 
 target_compile_options(RockYourBaby PRIVATE -Wall -Wextra -Wshadow)
