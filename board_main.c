@@ -1,134 +1,522 @@
-/* board_main.c - runs the Decision Making submodule on the PYNQ board.
- *
- * Every 100 ms:
- *   1. read every byte that has arrived from the heartbeat board (UART0) and crying board (UART1)
- *   2. heart rate older than 2.5 s counts as 0 (no valid heartbeat)
- *   3. algo_step() decides the cell
- *   4. send the cell to the motor board (UART0 TX) when it changes, and every 1 s as keep-alive
- *
- * Only compiled for the board (make adds -DBOARD); on the laptop main.c + fake_baby.c are used.
- *
- * ASSUMED until agreed with the team (change only the defines / the two parse lines):
- *   heartbeat -> us : ASCII number + newline, e.g. "123\n"   ("0\n" = no valid heartbeat)
- *   crying    -> us : ASCII number + newline, e.g. "57\n"
- *   us -> motors    : "F,A\n", e.g. "3,2\n"
- */
 #ifdef BOARD
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 199309L   // makes clock_gettime visible (unless the Makefile already did)
-#endif
-#include <stdio.h>
-#include <time.h>
 #include <libpynq.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <signal.h>
+#include <time.h>
 #include "algorithm.h"
-#ifdef USE_GUI
-#include "gui.h"
-#endif
 
-#define PIN_HEART_RX  IO_AR0      // ASSUMED: wire from the heartbeat board's TX
-#define PIN_MOTOR_TX  IO_AR1      // ASSUMED: wire to the motor board's RX
-#define PIN_CRY_RX    IO_AR2      // ASSUMED: wire from the crying board's TX
-#define TICK_MS       100         // algorithm step time (ms)
-#define HR_TIMEOUT_S  2.5f        // no heart rate for this long -> send 0 to the algorithm
-#define KEEPALIVE_S   1.0f        // resend the cell at least this often (s)
+// ================= CORRECTED PINS =================
 
-typedef struct {                  // collects the digits of one line from a UART
-    int value;                    // number read so far
-    int digits;                   // how many digits so far
-} LineReader;
+#define HEART_RX_PIN IO_AR0
+#define CRY_RX_PIN IO_AR1
+#define MOTOR_TX_PIN IO_AR2
 
-static double t0;                 // clock at start-up
+#define HEART_UART UART0
+#define CRY_UART UART1
+#define MOTOR_UART UART0
 
-static double clock_s(void) {     // Linux clock in s; double because it counts from boot
+#define TIMEOUT_S 3.0
+#define KEEPALIVE_S 1.0
+#define TICK_MS 10
+#define ALGO_TICK_S 0.1      // algo_step must be called every 100 ms
+
+#define ENABLE_LCD 1
+#define DEBUG_RAW 1
+
+volatile sig_atomic_t running = 1;
+
+// ================= STOP PROGRAM =================
+
+void stopProgram(int sig)
+{
+    (void)sig;
+    running = 0;
+}
+
+// ================= TIME FUNCTION =================
+
+double clock_s(void)
+{
     struct timespec ts;
+
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+
+    return (double)ts.tv_sec +
+           (double)ts.tv_nsec / 1e9;
 }
 
-static float now_s(void) {        // seconds since start-up
-    return (float)(clock_s() - t0);
-}
+// ================= UART READER =================
 
-/* Read all bytes that have arrived on this UART, never waiting.
-   Returns 1 and puts the number in *out when a complete line was received. */
-static int read_number(int uart, LineReader *r, int *out) {
-    int got = 0;
-    while (uart_has_data(uart)) {                 // uart_recv() waits, so only call it when data is there
-        char c = (char)uart_recv(uart);
-        if (c >= '0' && c <= '9') {
-            if (r->digits < 3) r->value = r->value * 10 + (c - '0');
-            r->digits++;
-        } else if (c == '\n') {
-            if (r->digits >= 1 && r->digits <= 3) { *out = r->value; got = 1; }
-            r->value = 0;                         // start the next line
-            r->digits = 0;
-        } else if (c != '\r') {                   // anything else: garbage, throw the line away
-            r->value = 0;
-            r->digits = 100;                      // marks the line as bad until the next '\n'
+typedef struct
+{
+    int value;
+    int digits;
+    int invalid;
+
+    unsigned long bytes;
+    unsigned long messages;
+    unsigned long errors;
+
+} UARTReader;
+
+// ================= RECEIVE UART NUMBER =================
+
+int receiveNumber(int uart,
+                  UARTReader *reader,
+                  int *result,
+                  int maximum)
+{
+    int received = 0;
+
+    for (int i = 0;
+         i < 128 && uart_has_data(uart);
+         i++)
+    {
+        uint8_t c = uart_recv(uart);
+
+        reader->bytes++;
+
+        // Debug incoming crying bytes
+
+        if (DEBUG_RAW && uart == CRY_UART)
+        {
+            printf("CRY RX BYTE: 0x%02X\n",
+                   (unsigned int)c);
+        }
+
+        // Receive numerical characters
+
+        if (c >= '0' && c <= '9')
+        {
+            if (reader->digits < 3)
+            {
+                reader->value =
+                    reader->value * 10 + (c - '0');
+
+                reader->digits++;
+            }
+            else
+            {
+                reader->invalid = 1;
+            }
+        }
+
+        // Complete message
+
+        else if (c == '\n')
+        {
+            if (!reader->invalid &&
+                reader->digits > 0 &&
+                reader->value <= maximum)
+            {
+                *result = reader->value;
+
+                received = 1;
+
+                reader->messages++;
+            }
+            else
+            {
+                reader->errors++;
+            }
+
+            reader->value = 0;
+            reader->digits = 0;
+            reader->invalid = 0;
+        }
+
+        else if (c != '\r')
+        {
+            reader->invalid = 1;
         }
     }
-    return got;
+
+    return received;
 }
 
-static void send_cell(int f, int a) {             // "F,A\n" to the motor board
-    if (f < 1) f = 1;                             // never send anything outside 1..5
-    if (f > 5) f = 5;
-    if (a < 1) a = 1;
-    if (a > 5) a = 5;
-    char msg[5] = { (char)('0' + f), ',', (char)('0' + a), '\n', 0 };
-    for (int i = 0; msg[i] != 0; i++) uart_send(UART0, (uint8_t)msg[i]);
+// ================= REGION LIMIT =================
+
+int limitRegion(int region)
+{
+    if (region < 1)
+        return 1;
+
+    if (region > 5)
+        return 5;
+
+    return region;
 }
 
-int main(void) {
-#ifdef USE_GUI
-    gui_init();                                   // gui_init() also calls pynq_init()
-#else
+// ================= DECISION ALGORITHM =================
+
+
+// ================= TRANSMIT TO MOTOR =================
+
+void sendCommands(int frequency, int amplitude)
+{
+    frequency = limitRegion(frequency);
+    amplitude = limitRegion(amplitude);
+    char message[16];
+
+    // Message format: F,A\n
+
+    snprintf(message, sizeof(message),
+             "%d,%d\n", frequency, amplitude);
+
+    for (int i = 0; message[i] != '\0'; i++)
+    {
+        uart_send(MOTOR_UART,
+                  (uint8_t)message[i]);
+    }
+
+    printf("MOTOR TX: %d,%d\n",
+           frequency, amplitude);
+
+    fflush(stdout);
+}
+
+// ================= LCD GUI =================
+
+void updateDisplay(display_t *display,
+                   FontxFile *font,
+                   int bpm,
+                   int crying,
+                   int frequency,
+                   int amplitude,
+                   int heartAvailable,
+                   int cryAvailable)
+{
+    char text[32];
+
+    displayDrawFillRect(display,
+        5, 40, 230, 215, RGB_BLACK);
+
+    // Heartbeat
+
+    if (heartAvailable)
+    {
+        snprintf(text, sizeof(text),
+                 "BPM: %d", bpm);
+    }
+    else
+    {
+        snprintf(text, sizeof(text),
+                 "BPM: NO DATA");
+    }
+
+    displayDrawString(display, font, 10, 60,
+        (uint8_t *)text, RGB_RED);
+
+    // Crying
+
+    if (cryAvailable)
+    {
+        snprintf(text, sizeof(text),
+                 "Crying: %d%%", crying);
+    }
+    else
+    {
+        snprintf(text, sizeof(text),
+                 "Crying: NO DATA");
+    }
+
+    displayDrawString(display, font, 10, 90,
+        (uint8_t *)text, RGB_YELLOW);
+
+    // Amplitude
+
+    snprintf(text, sizeof(text),
+             "Amplitude: %d", amplitude);
+
+    displayDrawString(display, font, 10, 125,
+        (uint8_t *)text, RGB_WHITE);
+
+    // Frequency
+
+    snprintf(text, sizeof(text),
+             "Frequency: %d", frequency);
+
+    displayDrawString(display, font, 10, 155,
+        (uint8_t *)text, RGB_WHITE);
+
+    // UART status
+
+    if (heartAvailable && cryAvailable)
+    {
+        snprintf(text, sizeof(text),
+                 "TX: %d,%d", frequency, amplitude);
+
+        displayDrawString(display, font, 10, 195,
+            (uint8_t *)text, RGB_GREEN);
+    }
+    else
+    {
+        displayDrawString(display, font, 10, 195,
+            (uint8_t *)"WAITING FOR DATA", RGB_YELLOW);
+    }
+}
+
+// ================= MAIN =================
+
+int main(void)
+{
+    signal(SIGINT, stopProgram);
+
     pynq_init();
-#endif
-    switchbox_set_pin(PIN_HEART_RX, SWB_UART0_RX);
-    switchbox_set_pin(PIN_MOTOR_TX, SWB_UART0_TX);
-    switchbox_set_pin(PIN_CRY_RX, SWB_UART1_RX);
+
+    // Initialise both UART channels
+
     uart_init(UART0);
     uart_init(UART1);
-    uart_reset_fifos(UART0);                      // forget bytes from before we started
+
+    // ================= LCD INITIALISATION =================
+
+    display_t display;
+    FontxFile font[2];
+
+    if (ENABLE_LCD)
+    {
+        display_init(&display);
+
+        InitFontx(font,
+            "../../fonts/ILGH16XB.FNT", "");
+
+        displaySetFontDirection(
+            &display, TEXT_DIRECTION0);
+
+        displayFillScreen(&display, RGB_BLACK);
+
+        displayDrawString(&display, font, 10, 25,
+            (uint8_t *)"DECISION MAKING", RGB_BLUE);
+    }
+
+    // ================= CORRECTED CONNECTIONS =================
+
+    // Heartbeat AR0 -> Decision AR0
+
+    switchbox_set_pin(HEART_RX_PIN,
+                      SWB_UART0_RX);
+
+    // Crying AR0 -> Decision AR1
+
+    switchbox_set_pin(CRY_RX_PIN,
+                      SWB_UART1_RX);
+
+    // Decision AR2 -> Motor AR0
+
+    switchbox_set_pin(MOTOR_TX_PIN,
+                      SWB_UART0_TX);
+
+    // Reset UART buffers once at startup
+
+    uart_reset_fifos(UART0);
     uart_reset_fifos(UART1);
 
-    LineReader heart = {0, 0}, cry = {0, 0};
-    int last_bpm = 0, last_cry = 100, value;
-    int f = 5, a = 5, sent_f = 0, sent_a = 0;
-    float t_bpm = -100.0f, t_sent = -100.0f;
-#ifdef USE_GUI
-    float t_gui = -100.0f;
-#endif
-    t0 = clock_s();                               // from now on now_s() counts from 0
+    // ================= VARIABLES =================
 
-    algo_init();
-    printf("Decision Making running\n");
-    while (1) {
-        float t = now_s();
+    UARTReader heartReader = {0};
+    UARTReader cryReader = {0};
 
-        if (read_number(UART0, &heart, &value)) { last_bpm = value; t_bpm = t; }
-        if (read_number(UART1, &cry, &value) && value <= 100) last_cry = value;
-        int bpm = (t - t_bpm > HR_TIMEOUT_S) ? 0 : last_bpm;   // too old = no heartbeat
+    int bpm = 0;
+    int crying = 0;
 
-        algo_step((float)bpm, (float)last_cry, t, &f, &a);
+    int frequency = 0;
+    int amplitude = 0;
 
-        if (f != sent_f || a != sent_a || t - t_sent >= KEEPALIVE_S) {
-            send_cell(f, a);
-            sent_f = f;
-            sent_a = a;
-            t_sent = t;
+    int lastFrequency = 0;
+    int lastAmplitude = 0;
+
+    int heartAvailable = 0;
+    int cryAvailable = 0;
+
+    int value = 0;
+
+    double lastHeartTime = 0.0;
+    double lastCryTime = 0.0;
+
+    double lastSendTime = -100.0;
+    double lastPrintTime = -100.0;
+
+    double startTime = clock_s();     // the algorithm counts time from 0
+    double lastAlgoTime = -100.0;
+    algo_init();                      // start at F5,A5
+
+    printf("\n============================\n");
+    printf("DECISION MAKING RUNNING\n");
+    printf("============================\n");
+
+    printf("Heartbeat RX: AR0 / UART0\n");
+    printf("Crying RX: AR1 / UART1\n");
+    printf("Motor TX: AR2 / UART0\n");
+
+    printf("============================\n\n");
+
+    fflush(stdout);
+
+    // ================= MAIN LOOP =================
+
+    while (running)
+    {
+        double now = clock_s();
+
+        // 1. Receive Heartbeat through AR0
+
+        if (receiveNumber(HEART_UART,
+                          &heartReader,
+                          &value,
+                          999))
+        {
+            bpm = value;
+
+            lastHeartTime = now;
+
+            heartAvailable = 1;
+
+            printf("HEARTBEAT RX: %d BPM\n", bpm);
         }
-#ifdef USE_GUI
-        if (t - t_gui >= 1.0f) {
-            gui_update(t, f, a, (float)bpm, (float)last_cry, stress_from_bpm((float)bpm),
-                       algo_phase_name(), algo_status());
-            t_gui = t;
+
+        // 2. Receive Crying through AR1
+
+        if (receiveNumber(CRY_UART,
+                          &cryReader,
+                          &value,
+                          100))
+        {
+            crying = value;
+
+            lastCryTime = now;
+
+            cryAvailable = 1;
+
+            printf("CRYING RX: %d%%\n", crying);
         }
-#endif
-        int used_ms = (int)((now_s() - t) * 1000.0f);         // keep a steady 100 ms tick
-        if (used_ms < TICK_MS) sleep_msec(TICK_MS - used_ms);
+
+        // 3. Heartbeat timeout
+
+        if (heartAvailable &&
+            now - lastHeartTime > TIMEOUT_S)
+        {
+            heartAvailable = 0;
+            bpm = 0;
+
+            printf("Heartbeat connection lost\n");
+        }
+
+        // 4. Crying timeout
+
+        if (cryAvailable &&
+            now - lastCryTime > TIMEOUT_S)
+        {
+            cryAvailable = 0;
+            crying = 0;
+
+            printf("Crying connection lost\n");
+        }
+
+        // 5. Calculate commands using both inputs
+
+        if (heartAvailable && cryAvailable)
+        {
+            if (now - lastAlgoTime >= ALGO_TICK_S)
+            {
+                algo_step((float)bpm, (float)crying,
+                (float)(now - startTime),
+                &frequency, &amplitude);
+                lastAlgoTime = now;
+            }
+
+            // Send when commands change,
+            // or every second as keep-alive
+
+            if (frequency != lastFrequency ||
+                amplitude != lastAmplitude ||
+                now - lastSendTime >= KEEPALIVE_S)
+            {
+                sendCommands(frequency, amplitude);
+
+                lastFrequency = frequency;
+                lastAmplitude = amplitude;
+
+                lastSendTime = now;
+            }
+        }
+        else
+        {
+            // Suspend commands when an input is lost
+
+            frequency = 0;
+            amplitude = 0;
+
+            lastFrequency = 0;
+            lastAmplitude = 0;
+        }
+
+        // 6. Display status every second
+
+        if (now - lastPrintTime >= 1.0)
+        {
+            printf("\n============================\n");
+
+            if (heartAvailable)
+                printf("Heartbeat: %d BPM\n", bpm);
+            else
+                printf("Heartbeat: NO DATA\n");
+
+            if (cryAvailable)
+                printf("Crying: %d%%\n", crying);
+            else
+                printf("Crying: NO DATA\n");
+
+            printf("UART0 bytes: %lu\n",
+                   heartReader.bytes);
+
+            printf("UART1 bytes: %lu\n",
+                   cryReader.bytes);
+
+            printf("UART1 messages: %lu\n",
+                   cryReader.messages);
+
+            printf("UART1 errors: %lu\n",
+                   cryReader.errors);
+
+            printf("Frequency: %d\n", frequency);
+            printf("Amplitude: %d\n", amplitude);
+
+            printf("============================\n\n");
+
+            if (ENABLE_LCD)
+            {
+                updateDisplay(
+                    &display,
+                    font,
+                    bpm,
+                    crying,
+                    frequency,
+                    amplitude,
+                    heartAvailable,
+                    cryAvailable
+                );
+            }
+
+            lastPrintTime = now;
+        }
+
+        fflush(stdout);
+
+        sleep_msec(TICK_MS);
     }
+
+    // ================= CLEANUP =================
+
+    if (ENABLE_LCD)
+        display_destroy(&display);
+
+    uart_destroy(UART0);
+    uart_destroy(UART1);
+
+    pynq_destroy();
+
     return 0;
 }
 #endif
