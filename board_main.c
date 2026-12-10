@@ -14,7 +14,9 @@
  *   us -> motors    : "F,A\n", e.g. "3,2\n"
  */
 #ifdef BOARD
-#define _POSIX_C_SOURCE 199309L   // makes clock_gettime visible
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 199309L   // makes clock_gettime visible (unless the Makefile already did)
+#endif
 #include <stdio.h>
 #include <time.h>
 #include <libpynq.h>
